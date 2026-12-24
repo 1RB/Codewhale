@@ -15,7 +15,7 @@
 //! # Wiring
 //!
 //! ```text
-//! Engine  ── after successful edit ──▶  LspManager.diagnostics_for(path, seq)
+//! Engine  ── after successful edit ──▶  LspManager.diagnostics_for_files(paths)
 //!                                              │
 //!                                              ▼
 //!                                       per-language LspClient
@@ -34,6 +34,7 @@
 //! PHP, C#). See [`LspConfig`] for defaults and `config.example.toml` for
 //! documentation.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -128,6 +129,8 @@ impl LspConfig {
         ))
     }
 }
+
+const TRANSPORT_OVERRUN: Duration = Duration::from_millis(100);
 
 type TransportSlot = Arc<AsyncMutex<Option<Arc<dyn LspTransport>>>>;
 
@@ -328,58 +331,92 @@ impl LspManager {
     /// max) or `None` when the manager is disabled / has no server / the
     /// poll times out.
     ///
-    /// The `_edit_seq` argument is currently a no-op; it exists in the
-    /// signature so the engine can correlate diagnostics back to a specific
-    /// edit when we add request batching in v0.7.x.
+    /// The `_edit_seq` argument is a no-op.
     pub async fn diagnostics_for(&self, file: &Path, _edit_seq: u64) -> Option<DiagnosticBlock> {
-        if !self.config.enabled {
-            return None;
-        }
-
-        let lang = registry::detect_language(file);
-        if lang == Language::Other {
-            // Custom extension fallback: check user-defined LSP servers
-            // for file extensions not covered by the built-in registry.
-            if let Some(custom) = self.config.custom_for_extension(file) {
-                return self.diagnostics_for_custom(file, custom).await;
-            }
-            return None;
-        }
-
-        let text = match self.read_workspace_text(file).await {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::debug!(?err, file = %file.display(), "lsp: read file failed");
-                return None;
-            }
-        };
-
-        let transport = self.transport_for(lang).await.ok()?;
-
-        self.poll_diagnostics(file, &text, transport).await
+        self.diagnostics_for_files(&[file.to_path_buf()])
+            .await
+            .pop()
     }
 
-    /// Shared diagnostics polling for the best-effort post-edit hook. This
-    /// keeps the legacy configured severity filter and `None` failure shape.
-    async fn poll_diagnostics(
-        &self,
-        file: &Path,
-        text: &str,
-        transport: Arc<dyn LspTransport>,
-    ) -> Option<DiagnosticBlock> {
-        match self
-            .poll_diagnostics_outcome(file, text, transport, self.config.include_warnings)
-            .await
-        {
-            DiagnosticPollOutcome::Success(result)
-                if !result.block.items.is_empty() && !result.freshness.is_superseded() =>
-            {
-                Some(result.block)
-            }
-            DiagnosticPollOutcome::Success(_)
-            | DiagnosticPollOutcome::Error(_)
-            | DiagnosticPollOutcome::Timeout => None,
+    pub async fn diagnostics_for_files(&self, files: &[PathBuf]) -> Vec<DiagnosticBlock> {
+        type Documents = Vec<(usize, PathBuf, String)>;
+        type Request = (Arc<dyn LspTransport>, Documents);
+
+        if !self.config.enabled {
+            return Vec::new();
         }
+        let mut seen = HashSet::new();
+        let mut servers: HashMap<(Language, Option<String>), Option<Request>> = HashMap::new();
+        for (index, file) in files.iter().enumerate() {
+            let lang = registry::detect_language(file);
+            if !seen.insert(file)
+                || (lang == Language::Other && self.config.custom_for_extension(file).is_none())
+            {
+                continue;
+            }
+            let text = match self.read_workspace_text(file).await {
+                Ok(text) => text,
+                Err(err) => {
+                    tracing::debug!(?err, file = %file.display(), "lsp: read file failed");
+                    continue;
+                }
+            };
+            let extension = (lang == Language::Other)
+                .then(|| file.extension()?.to_str().map(str::to_ascii_lowercase))
+                .flatten();
+            let server = match servers.entry((lang, extension)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let transport = self.transport_for_path(file).await.ok();
+                    entry.insert(transport.map(|transport| (transport, Documents::new())))
+                }
+            };
+            if let Some((_, documents)) = server {
+                documents.push((index, file.clone(), text));
+            }
+        }
+
+        let wait = Duration::from_millis(self.config.poll_after_edit_ms);
+        let mut polls = tokio::task::JoinSet::new();
+        for (transport, documents) in servers.into_values().flatten() {
+            polls.spawn(async move {
+                let request: Vec<_> = documents
+                    .iter()
+                    .map(|(_, file, text)| (file.as_path(), text.as_str()))
+                    .collect();
+                let replies = timeout(
+                    wait.saturating_add(TRANSPORT_OVERRUN),
+                    transport.diagnostics_for_documents(&request, wait),
+                )
+                .await;
+                drop(request);
+                (documents, replies)
+            });
+        }
+        let mut blocks = BTreeMap::new();
+        while let Some(poll) = polls.join_next().await {
+            let (documents, replies) = match poll {
+                Ok((documents, Ok(replies))) => (documents, replies),
+                Ok((_, Err(_))) => {
+                    tracing::debug!("lsp: diagnostics timed out");
+                    continue;
+                }
+                Err(err) => {
+                    tracing::debug!(?err, "lsp: diagnostics task failed");
+                    continue;
+                }
+            };
+            for ((index, file, text), reply) in documents.into_iter().zip(replies) {
+                if let DiagnosticPollOutcome::Success(result) =
+                    self.diagnostic_outcome(&file, &text, reply, self.config.include_warnings)
+                    && !result.block.items.is_empty()
+                    && !result.freshness.is_superseded()
+                {
+                    blocks.insert(index, result.block);
+                }
+            }
+        }
+        blocks.into_values().collect()
     }
 
     /// Send didOpen/didChange, wait, filter, sort, and truncate while retaining
@@ -396,20 +433,31 @@ impl LspManager {
         // stays silent; the outer bound only stops one that overruns. An
         // explicit empty publishDiagnostics payload is a successful
         // publication.
-        let outer_wait = wait.saturating_add(Duration::from_millis(100));
-        let raw = match timeout(outer_wait, transport.diagnostics_for(file, text, wait)).await {
-            Ok(Ok(items)) => items,
-            Ok(Err(err)) => {
+        let raw = timeout(
+            wait.saturating_add(TRANSPORT_OVERRUN),
+            transport.diagnostics_for(file, text, wait),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("LSP diagnostics timed out")));
+        self.diagnostic_outcome(file, text, raw, include_warnings)
+    }
+
+    fn diagnostic_outcome(
+        &self,
+        file: &Path,
+        text: &str,
+        raw: anyhow::Result<client::DiagnosticPublication>,
+        include_warnings: bool,
+    ) -> DiagnosticPollOutcome {
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(err) => {
                 tracing::debug!(?err, file = %file.display(), "lsp: diagnostics call failed");
                 return if err.to_string().contains("timed out") {
                     DiagnosticPollOutcome::Timeout
                 } else {
                     DiagnosticPollOutcome::Error(err.to_string())
                 };
-            }
-            Err(_) => {
-                tracing::debug!(file = %file.display(), "lsp: diagnostics timed out");
-                return DiagnosticPollOutcome::Timeout;
             }
         };
 
@@ -448,24 +496,6 @@ impl LspManager {
             total_diagnostic_count,
             truncated,
         })
-    }
-
-    /// Diagnostics path for a user-defined custom language server.
-    async fn diagnostics_for_custom(
-        &self,
-        file: &Path,
-        custom: &CustomLspDef,
-    ) -> Option<DiagnosticBlock> {
-        let ext = file.extension()?.to_str()?.to_ascii_lowercase();
-        let text = match self.read_workspace_text(file).await {
-            Ok(t) => t,
-            Err(err) => {
-                tracing::debug!(?err, file = %file.display(), "lsp: read file failed");
-                return None;
-            }
-        };
-        let transport = self.transport_for_custom(&ext, custom).await.ok()?;
-        self.poll_diagnostics(file, &text, transport).await
     }
 
     /// Lazy-spawn a custom LSP server for an extension.
@@ -2064,6 +2094,99 @@ pub mod tests {
         assert_eq!(repeated["diagnostic_version"], 1);
         assert_eq!(repeated["items"][0]["line"], 3);
         assert!(manager.diagnostics_for(&file, 1).await.is_none());
+    }
+
+    fn edited_files_fixture(root: &Path, wait_ms: u64, count: usize) -> (LspManager, Vec<PathBuf>) {
+        let files: Vec<PathBuf> = (0..count)
+            .map(|index| root.join(format!("file{index}.rs")))
+            .collect();
+        for (index, file) in files.iter().enumerate() {
+            std::fs::write(file, format!("text {index}")).unwrap();
+        }
+        let config = LspConfig {
+            poll_after_edit_ms: wait_ms,
+            ..LspConfig::default()
+        };
+        (LspManager::new(config, root.to_owned()), files)
+    }
+
+    #[tokio::test]
+    async fn silent_server_gets_every_edited_file_within_one_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let (manager, files) = edited_files_fixture(root.path(), 400, 5);
+        let (transport, mut outbound, _diag) = client::tests::diagnostic_fixture();
+        manager
+            .install_test_transport(Language::Rust, Arc::new(transport))
+            .await;
+        let started = std::time::Instant::now();
+        assert!(manager.diagnostics_for_files(&files).await.is_empty());
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(1_200), "{elapsed:?}");
+        for index in 0..files.len() {
+            let sent = client::tests::next_document(&mut outbound).await;
+            assert_eq!(sent["method"], "textDocument/didOpen");
+            assert_eq!(
+                sent["params"]["textDocument"]["text"],
+                format!("text {index}")
+            );
+        }
+        assert!(outbound.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn answers_for_some_edited_files_are_kept_when_the_rest_stay_silent() {
+        let root = tempfile::tempdir().unwrap();
+        let (manager, mut files) = edited_files_fixture(root.path(), 400, 4);
+        files.push(files[3].clone());
+        let (transport, mut outbound, diag) = client::tests::diagnostic_fixture();
+        manager
+            .install_test_transport(Language::Rust, Arc::new(transport))
+            .await;
+        let (blocks, ()) = tokio::join!(manager.diagnostics_for_files(&files), async {
+            for _ in 0..4 {
+                client::tests::next_document(&mut outbound).await;
+            }
+            for index in [3, 1] {
+                diag.send((
+                    files[index].clone(),
+                    Some(1),
+                    vec![client::tests::diagnostic(index as u32)],
+                ))
+                .await
+                .unwrap();
+            }
+        });
+        let answered: Vec<_> = blocks
+            .iter()
+            .map(|block| (block.file.clone(), block.items[0].line))
+            .collect();
+        assert_eq!(
+            answered,
+            [
+                (PathBuf::from("file1.rs"), 1),
+                (PathBuf::from("file3.rs"), 3)
+            ]
+        );
+        assert!(outbound.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn answers_published_while_files_are_still_being_sent_are_drained() {
+        let root = tempfile::tempdir().unwrap();
+        let (manager, files) = edited_files_fixture(root.path(), 5_000, 40);
+        let (transport, mut outbound, diag) = client::tests::diagnostic_fixture();
+        manager
+            .install_test_transport(Language::Rust, Arc::new(transport))
+            .await;
+        let (blocks, ()) = tokio::join!(manager.diagnostics_for_files(&files), async {
+            for file in &files {
+                client::tests::next_document(&mut outbound).await;
+                diag.send((file.clone(), Some(1), vec![client::tests::diagnostic(1)]))
+                    .await
+                    .unwrap();
+            }
+        });
+        assert_eq!(blocks.len(), files.len());
     }
 
     #[tokio::test]

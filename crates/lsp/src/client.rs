@@ -36,7 +36,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
 use super::diagnostics::{Diagnostic, Severity};
 use codewhale_runtime::process_tree::{ProcessTree, spawn_contained_tokio};
@@ -102,6 +102,20 @@ pub trait LspTransport: Send + Sync {
         text: &str,
         wait: Duration,
     ) -> Result<DiagnosticPublication>;
+
+    async fn diagnostics_for_documents(
+        &self,
+        documents: &[(&Path, &str)],
+        wait: Duration,
+    ) -> Vec<Result<DiagnosticPublication>> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut results = Vec::with_capacity(documents.len());
+        for (path, text) in documents {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            results.push(self.diagnostics_for(path, text, remaining).await);
+        }
+        results
+    }
 
     /// Send a JSON-RPC request and wait up to `wait` for the reply.
     ///
@@ -470,47 +484,115 @@ impl LspTransport for StdioLspTransport {
         text: &str,
         wait: Duration,
     ) -> Result<DiagnosticPublication> {
+        self.diagnostics_for_documents(&[(path, text)], wait)
+            .await
+            .pop()
+            .unwrap_or_else(|| Err(anyhow!("LSP diagnostics returned no outcome")))
+    }
+
+    async fn diagnostics_for_documents(
+        &self,
+        documents: &[(&Path, &str)],
+        wait: Duration,
+    ) -> Vec<Result<DiagnosticPublication>> {
         // One receiver cannot serve concurrent polling safely: serialize the
         // open/version/send/wait transaction, including semantic ensure_open.
         let deadline = tokio::time::Instant::now() + wait;
-        let mut opened = timeout(wait, self.diagnostics_gate.lock())
-            .await
-            .map_err(|_| anyhow!("LSP diagnostics timed out waiting for another document"))?;
-        let version = timeout(
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-            self.open_or_change(&mut opened, path, text, true),
-        )
-        .await
-        .map_err(|_| anyhow!("LSP diagnostics timed out sending document"))??;
+        let Ok(mut opened) = timeout_at(deadline, self.diagnostics_gate.lock()).await else {
+            return documents
+                .iter()
+                .map(|_| {
+                    Err(anyhow!(
+                        "LSP diagnostics timed out waiting for another document"
+                    ))
+                })
+                .collect();
+        };
         let mut rx = self.diagnostics_rx.lock().await;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return silent_reply(opened.get(path));
-            }
-            let (file, published_version, items) = match timeout(remaining, rx.recv()).await {
-                Ok(Some(item)) => item,
-                Ok(None) => {
-                    return Err(anyhow!(
-                        "LSP diagnostics channel closed before publishDiagnostics"
-                    ));
+        let mut sent = Vec::with_capacity(documents.len());
+        let mut early = Vec::new();
+        {
+            let send = async {
+                for (path, text) in documents {
+                    sent.push(self.open_or_change(&mut opened, path, text, true).await);
                 }
-                Err(_) => return silent_reply(opened.get(path)),
+            };
+            tokio::pin!(send);
+            let _ = timeout_at(deadline, async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut send => break,
+                        Some(publication) = rx.recv() => early.push(publication),
+                    }
+                }
+            })
+            .await;
+        }
+        let mut versions = Vec::with_capacity(documents.len());
+        let mut results = Vec::with_capacity(documents.len());
+        for outcome in sent {
+            match outcome {
+                Ok(version) => {
+                    versions.push(version);
+                    results.push(None);
+                }
+                Err(error) => {
+                    versions.push(0);
+                    results.push(Some(Err(error)));
+                }
+            }
+        }
+        results.resize_with(documents.len(), || {
+            Some(Err(anyhow!("LSP diagnostics timed out sending document")))
+        });
+
+        let mut early = early.into_iter();
+        let mut closed = false;
+        while early.len() > 0 || results.iter().any(Option::is_none) {
+            let publication = match early.next() {
+                Some(publication) => Some(publication),
+                None if tokio::time::Instant::now() >= deadline => break,
+                None => match timeout_at(deadline, rx.recv()).await {
+                    Ok(publication) => publication,
+                    Err(_) => break,
+                },
+            };
+            let Some((file, published_version, items)) = publication else {
+                closed = true;
+                break;
             };
             if let Some(doc) = opened.get_mut(&file) {
                 doc.record(published_version, &items);
             }
-            if file.as_path() != path
+            let Some(index) = documents.iter().position(|(path, _)| *path == file) else {
+                continue;
+            };
+            let Some(&version) = versions.get(index) else {
+                continue;
+            };
+            if matches!(results[index], Some(Err(_)))
                 || published_version.is_some_and(|published| published != version)
             {
                 continue;
             }
-            return Ok(DiagnosticPublication {
+            results[index] = Some(Ok(DiagnosticPublication {
                 items,
                 document_version: Some(version),
                 diagnostic_version: published_version,
-            });
+            }));
         }
+        results
+            .into_iter()
+            .zip(documents)
+            .map(|(result, (path, _))| match result {
+                Some(result) => result,
+                None if closed => Err(anyhow!(
+                    "LSP diagnostics channel closed before publishDiagnostics"
+                )),
+                None => silent_reply(opened.get(*path)),
+            })
+            .collect()
     }
 
     async fn request_for_document(

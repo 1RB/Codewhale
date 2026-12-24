@@ -6343,14 +6343,6 @@ impl Engine {
                         }
                     }
 
-                    // #136: post-edit LSP diagnostics hook. We only run
-                    // this on success — failed edits leave the file
-                    // untouched, so polling for diagnostics would just
-                    // surface stale state.
-                    if output.success && tool_was_executed {
-                        self.run_post_edit_lsp_hook(&outcome.name, &tool_input)
-                            .await;
-                    }
                     let nested_edited_calls: Vec<(String, serde_json::Value)> = output
                         .metadata
                         .as_ref()
@@ -6367,9 +6359,16 @@ impl Engine {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    for (nested_name, nested_input) in &nested_edited_calls {
-                        self.run_post_edit_lsp_hook(nested_name, nested_input).await;
+                    // #136: post-edit LSP diagnostics hook. We only run
+                    // this on success — failed edits leave the file
+                    // untouched, so polling for diagnostics would just
+                    // surface stale state.
+                    let mut edits = Vec::new();
+                    if output.success && tool_was_executed {
+                        edits.push((outcome.name.as_str(), &tool_input));
                     }
+                    edits.extend(nested_edited_calls.iter().map(|(n, i)| (n.as_str(), i)));
+                    self.run_post_edit_lsp_hook(&edits).await;
 
                     // #3026: pipe `additionalContext` from tool_call_before
                     // hooks back to the model alongside the tool result.

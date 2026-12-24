@@ -747,7 +747,7 @@ async fn post_edit_hook_injects_diagnostics_message_before_next_request() {
 
     // Simulate the success path of an edit_file tool call.
     let input = json!({ "path": "src/main.rs", "search": "0", "replace": "\"not a number\"" });
-    engine.run_post_edit_lsp_hook("edit_file", &input).await;
+    engine.run_post_edit_lsp_hook(&[("edit_file", &input)]).await;
     assert_eq!(engine.pending_lsp_blocks.len(), 1);
 
     // Flush prepares the synthetic message.
@@ -779,6 +779,71 @@ async fn post_edit_hook_injects_diagnostics_message_before_next_request() {
 }
 
 #[tokio::test]
+async fn post_edit_hook_shares_one_deadline_across_patch_and_nested_edits() {
+    use codewhale_lsp::client::{DiagnosticPublication, LspTransport};
+    use std::path::Path;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct SilentTransport(std::sync::Mutex<Vec<Vec<String>>>);
+
+    #[async_trait::async_trait]
+    impl LspTransport for SilentTransport {
+        async fn diagnostics_for(
+            &self,
+            path: &Path,
+            text: &str,
+            wait: Duration,
+        ) -> anyhow::Result<DiagnosticPublication> {
+            self.diagnostics_for_documents(&[(path, text)], wait)
+                .await
+                .remove(0)
+        }
+
+        async fn diagnostics_for_documents(
+            &self,
+            documents: &[(&Path, &str)],
+            _wait: Duration,
+        ) -> Vec<anyhow::Result<DiagnosticPublication>> {
+            let texts = documents.iter().map(|(_, text)| text.to_string());
+            self.0.lock().unwrap().push(texts.collect());
+            documents
+                .iter()
+                .map(|_| Err(anyhow::anyhow!("timed out")))
+                .collect()
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    for name in ["a", "b", "c"] {
+        fs::write(tmp.path().join(format!("{name}.rs")), name).unwrap();
+    }
+    let engine_config = EngineConfig {
+        workspace: tmp.path().to_path_buf(),
+        lsp_config: Some(codewhale_lsp::LspConfig::default()),
+        ..Default::default()
+    };
+    let (mut engine, _handle) = Engine::new(engine_config, &Config::default());
+    let silent = std::sync::Arc::new(SilentTransport::default());
+    engine
+        .lsp_manager
+        .install_test_transport(codewhale_lsp::Language::Rust, silent.clone())
+        .await;
+
+    let patch = json!({
+        "patch": "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+a\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-x\n+b\n"
+    });
+    let nested = json!({ "path": "c.rs" });
+    engine
+        .run_post_edit_lsp_hook(&[("apply_patch", &patch), ("write_file", &nested)])
+        .await;
+    assert_eq!(*silent.0.lock().unwrap(), [["a", "b", "c"]]);
+    assert!(engine.pending_lsp_blocks.is_empty());
+}
+
+#[tokio::test]
 async fn post_edit_hook_is_silent_when_lsp_disabled() {
     let tmp = tempdir().expect("tempdir");
     let workspace = tmp.path().to_path_buf();
@@ -798,7 +863,7 @@ async fn post_edit_hook_is_silent_when_lsp_disabled() {
     let (mut engine, _handle) = Engine::new(engine_config, &Config::default());
 
     let input = json!({ "path": "src/main.rs", "search": "x", "replace": "y" });
-    engine.run_post_edit_lsp_hook("edit_file", &input).await;
+    engine.run_post_edit_lsp_hook(&[("edit_file", &input)]).await;
     assert!(engine.pending_lsp_blocks.is_empty());
 
     let messages_before = engine.session.messages.len();
@@ -830,7 +895,7 @@ async fn post_edit_hook_skips_unknown_tool_names() {
         .await;
 
     let input = json!({ "path": "src/main.rs" });
-    engine.run_post_edit_lsp_hook("read_file", &input).await;
+    engine.run_post_edit_lsp_hook(&[("read_file", &input)]).await;
     assert!(engine.pending_lsp_blocks.is_empty());
     assert_eq!(fake.call_count(), 0);
 }
